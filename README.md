@@ -83,6 +83,18 @@ The migration deadline defaults to `timeout-seconds: 1800`. Keep `no-output-time
 
 Remove the `after_initialize` migrate block from your app's `config/environments/production.rb`. Write migrations that work with the code that's already running: old pods keep serving requests until the rollout finishes. See [#11](https://github.com/brandnewbox/drydock_orb/issues/11) for the earlier boot-time migration setup.
 
+# Notifying Sentry of Deploys
+
+`drydock/notify-sentry-deploy` creates a Sentry release for the commit, sets its commits, finalizes it and records a deploy. It installs Sentry's CLI (the `sentry` npm package) in `cimg/node:lts`. Give it the `SENTRY_RELEASE_CREDENTIALS` context, which holds `SENTRY_AUTH_TOKEN` and `SENTRY_ORG`.
+
+The CLI version comes from, in this order:
+
+1. The `sentry-cli-version` job parameter, for one app only (default empty).
+2. The `SENTRY_CLI_VERSION` variable in the `SENTRY_RELEASE_CREDENTIALS` context, for all apps.
+3. The default pinned in the orb (`4.6.0`).
+
+To move all apps to a new CLI version, set `SENTRY_CLI_VERSION` in the context. No orb release is necessary.
+
 # Test Jobs
 
 We used to include a bunch of jobs in this orb to perform tests. But it turned into `test-with-x` and `test-with-y` and `test-with-z-but-not-a` over time. So we decided to move all tests to a local level configuration and keep this orb focused on S2I builds and deploying to K8S.
