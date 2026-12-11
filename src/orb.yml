@@ -573,12 +573,38 @@ jobs:
             auth=$(printf '%s:%s' "$PRIVATE_REGISTRY_USERNAME" "$PRIVATE_REGISTRY_PASSWORD" | base64 | tr -d '\n')
             jq --arg registry "<< parameters.registry >>" --arg auth "$auth" '.auths[$registry].auth = $auth' \
               ~/.docker/config.json > ~/.docker/config.json.new && mv ~/.docker/config.json.new ~/.docker/config.json
-            for source in "$DRYDOCK_IMAGE_REPO:$base" ${DRYDOCK_CACHE_TAG:+"$DRYDOCK_IMAGE_REPO:$DRYDOCK_CACHE_TAG"}; do
-              if docker buildx imagetools inspect "$source" > /dev/null 2>&1; then
-                if docker buildx imagetools create --tag "$DRYDOCK_IMAGE" "$source"; then
-                  echo "Tagged $source as $DRYDOCK_IMAGE: no build is necessary."
-                  exit 0
-                fi
+            # Copy the manifest to the new tag with the registry API: one GET and one PUT,
+            # and the digest does not change.
+            registry_retag() {
+              host="${DRYDOCK_IMAGE_REPO%%/*}"; path="${DRYDOCK_IMAGE_REPO#*/}"
+              challenge=$(curl -sS -o /dev/null -D - "https://$host/v2/" | tr -d '\r' | grep -i '^www-authenticate:')
+              realm=$(printf '%s' "$challenge" | sed -n 's/.*realm="\([^"]*\)".*/\1/p')
+              service=$(printf '%s' "$challenge" | sed -n 's/.*service="\([^"]*\)".*/\1/p')
+              [ -n "$realm" ] || return 1
+              token=$(curl -fsS ${PRIVATE_REGISTRY_USERNAME:+-u "$PRIVATE_REGISTRY_USERNAME:$PRIVATE_REGISTRY_PASSWORD"} -G "$realm" \
+                --data-urlencode "service=$service" --data-urlencode "scope=repository:$path:pull,push" | jq -r '.token // .access_token // empty')
+              [ -n "$token" ] || return 1
+              accept="application/vnd.oci.image.index.v1+json,application/vnd.docker.distribution.manifest.list.v2+json"
+              accept="$accept,application/vnd.oci.image.manifest.v1+json,application/vnd.docker.distribution.manifest.v2+json"
+              curl -fsS -H "Authorization: Bearer $token" -H "Accept: $accept" -D /tmp/drydock/manifest.headers \
+                -o /tmp/drydock/manifest "https://$host/v2/$path/manifests/$1" || return 1
+              type=$(tr -d '\r' < /tmp/drydock/manifest.headers | grep -i '^content-type:' | tail -1 | awk '{ print $2 }')
+              [ -n "$type" ] || return 1
+              curl -fsS -X PUT -H "Authorization: Bearer $token" -H "Content-Type: $type" \
+                --data-binary @/tmp/drydock/manifest -o /dev/null "https://$host/v2/$path/manifests/$2"
+            }
+            target_tag="${DRYDOCK_IMAGE##*:}"
+            for tag in "$base" ${DRYDOCK_CACHE_TAG:+"$DRYDOCK_CACHE_TAG"}; do
+              source="$DRYDOCK_IMAGE_REPO:$tag"
+              if registry_retag "$tag" "$target_tag"; then
+                echo "Tagged $source as $DRYDOCK_IMAGE (registry API): no build is necessary."
+                exit 0
+              fi
+              # Fallback: imagetools also talks to the registry directly (no Docker engine)
+              if docker buildx imagetools inspect --raw "$source" > /dev/null 2>&1 \
+                && docker buildx imagetools create --prefer-index=false --tag "$DRYDOCK_IMAGE" "$source"; then
+                echo "Tagged $source as $DRYDOCK_IMAGE (imagetools): no build is necessary."
+                exit 0
               fi
               echo "Cannot reuse $source"
             done
@@ -621,7 +647,7 @@ jobs:
             # Some BuildKit versions fail the build when a cache image does not exist,
             # so use only the images that the registry has.
             add_cache() {
-              if docker buildx imagetools inspect "$1" > /dev/null 2>&1; then
+              if docker buildx imagetools inspect --raw "$1" > /dev/null 2>&1; then
                 cache_from="$cache_from --cache-from $1"; echo "Cache source: $1"
               else
                 echo "No cache image $1"
