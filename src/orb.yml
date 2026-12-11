@@ -641,8 +641,8 @@ jobs:
             --tag "$DRYDOCK_IMAGE" \
             --file << parameters.dockerfile-path >> \
             . 2>&1 | tee /tmp/drydock/build.log
-            steps=$(grep -oE '^#[0-9]+ \[[^]]*\]' /tmp/drydock/build.log | grep -v internal | sort -u | wc -l)
-            cached=$(grep -oE '^#[0-9]+ CACHED' /tmp/drydock/build.log | sort -u | wc -l)
+            steps=$( (grep -oE '^#[0-9]+ \[[^]]*\]' /tmp/drydock/build.log || true) | (grep -v internal || true) | sort -u | wc -l)
+            cached=$( (grep -oE '^#[0-9]+ CACHED' /tmp/drydock/build.log || true) | sort -u | wc -l)
             echo "Inline cache: $cached cached of $steps build steps"
       - when:
           condition: << parameters.cache-assets >>
