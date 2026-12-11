@@ -618,7 +618,15 @@ jobs:
           name: Build the image
           command: |
             cache_from=""
-            add_cache() { cache_from="$cache_from --cache-from $1"; echo "Cache source: $1"; }
+            # Some BuildKit versions fail the build when a cache image does not exist,
+            # so use only the images that the registry has.
+            add_cache() {
+              if docker buildx imagetools inspect "$1" > /dev/null 2>&1; then
+                cache_from="$cache_from --cache-from $1"; echo "Cache source: $1"
+              else
+                echo "No cache image $1"
+              fi
+            }
             [ -z "$DRYDOCK_CACHE_TAG" ] || add_cache "$DRYDOCK_IMAGE_REPO:$DRYDOCK_CACHE_TAG"
             # The parents of this commit: the branch's previous build, and for a merge
             # commit also the tip of the merged branch. Images that do not exist are ignored.
