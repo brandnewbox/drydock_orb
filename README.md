@@ -95,6 +95,70 @@ The CLI version comes from, in this order:
 
 To move all apps to a new CLI version, set `SENTRY_CLI_VERSION` in the context. No orb release is necessary.
 
+# CircleCI Credits (2.5.0)
+
+Version 2.5.0 changes three things to use fewer CircleCI credits. To get them, change the orb version in your app to `brandnewbox/drydock@2.5.0`.
+
+## Build cache: inline cache, no Docker layer caching
+
+`build-and-push` no longer turns on Docker layer caching (DLC). DLC costs 200 credits for each build job, which is about 85% of the cost of a typical build. The build uses the BuildKit inline cache instead:
+
+- It builds with `BUILDKIT_INLINE_CACHE=1`, so the pushed image holds its own cache data. No extra registry storage is necessary.
+- It uses `--cache-from` with these images: the image that the default branch last pushed (`<image>:<cache-tag>`, for example `brandnewbox/APP-builder:main`), the images of the commit's parents (`<image>:<parent SHA>`), and the images in `cache-from`. Images that do not exist are ignored.
+- On the default branch, the job also pushes `<image>:<cache-tag>`. `cache-tag` is empty by default, which means the name of the default branch.
+
+For a `production` target that copies from a builder stage, give the builder image of the same commit:
+
+```yaml
+- drydock/build-and-push:
+    name: build-and-push-production
+    built-image: << pipeline.parameters.registry >>/<< pipeline.parameters.final-image >>:${CIRCLE_SHA1}
+    build-target: production
+    cache-from: << pipeline.parameters.registry >>/<< pipeline.parameters.builder-image >>:${CIRCLE_SHA1}
+```
+
+The build log ends with `Inline cache: N cached of M build steps`. The first build after the upgrade has no cache data to use, so it is slower. The builds after it use the cache.
+
+If a repo needs DLC, set `docker-layer-caching: true` on its `build-and-push` jobs.
+
+## Skip when only Terraform, GitHub settings or docs change
+
+The orb's jobs first compare the commit with the default branch. If every changed file matches `skip-paths`, the job stops at once with success (`circleci-agent step halt`). The default `skip-paths` is `terraform/ .github/ docs/ *.md`:
+
+- An entry that ends in `/` matches every file below that directory, at the root of the repository.
+- Other entries are shell patterns for the full path. `*` also matches `/`, so `*.md` matches Markdown files in all directories.
+
+How the commit is compared:
+
+- On the default branch: with the commit's first parent. For a merge commit, that is everything the merge brings in.
+- On other branches: with the merge base of the default branch.
+- Renames count as two changes (the old path and the new path).
+- The job does not skip when the diff cannot be computed (no git, a shallow clone, no merge base, the default branch is not known), and when no file changed. So an empty commit always runs the full pipeline.
+
+Which jobs skip:
+
+- `build-and-push`: it does not build. It tags an earlier image as this commit's image, so that jobs that use the image (for example your `test` job) can start: first the image of the base commit, then `<image>:<cache-tag>`. If neither exists, it builds as usual.
+- `run-migrations`, `create-deployment`, `notify-sentry-deploy`: they check out the code, compare and halt. So a Terraform-only merge to `main` does not redeploy the same code.
+- `default-test-steps` and `default-test-steps-parallel`: they check out the code to `/tmp/drydock-src` and halt. Put them first in your `test` job. The test image must have `git`; if it does not, the tests run as usual.
+- `run-danger` does not skip.
+
+Each job that halts is marked successful, and the jobs after it still start. That is why each job checks for itself.
+
+To change the patterns, set `skip-paths` on the job (or on `default-test-steps`). To turn the skip off, set `skip-paths: ""`. If the default branch cannot be found from `origin`, set `default-branch`.
+
+The `halt-if-only-skip-paths-changed` command is available for your own jobs. Use `checkout: true` in a job that does not check out the code.
+
+Be careful: on the default branch, only the first parent is compared. If you push more than one commit to `main` at once and the last one changes only Terraform, the pipeline skips and the earlier application commits are not built or deployed. Push an empty commit to deploy them. Merges through pull requests are not affected.
+
+## Resource classes
+
+| Job | Default `resource-class` |
+|---|---|
+| `build-and-push` | `medium` (the remote Docker engine is billed at the same class) |
+| `run-migrations`, `create-deployment`, `notify-sentry-deploy`, `run-danger` | `small` |
+
+Set `resource-class` on a job to change it.
+
 # Test Jobs
 
 We used to include a bunch of jobs in this orb to perform tests. But it turned into `test-with-x` and `test-with-y` and `test-with-z-but-not-a` over time. So we decided to move all tests to a local level configuration and keep this orb focused on S2I builds and deploying to K8S.
@@ -103,4 +167,6 @@ To help ease the transition, those jobs have been archived in [archived_test_job
 
 # Updating?
 
-Don't forget to bump the version in `.circleci/config.yml` and in the example in `src/orb.yml` everytime!
+Don't forget to bump the version in `.circleci/config.yml` and in the example in `src/orb.yml` everytime, and add the changes to `CHANGELOG.md`!
+
+Pushing a branch other than `master` publishes dev versions of the orb (`brandnewbox/drydock@dev:alpha` and `brandnewbox/drydock@dev:<first 7 characters of the commit SHA>`). Use one in an app branch to test a change before it is released. Merging to `master` publishes the version in `.circleci/config.yml`.

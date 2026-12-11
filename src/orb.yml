@@ -12,7 +12,7 @@ examples:
     usage:
       version: 2.1
       orbs:
-        drydock: brandnewbox/drydock@2.4.0
+        drydock: brandnewbox/drydock@2.5.0
       parameters:
         registry:
           type: string
@@ -58,6 +58,8 @@ examples:
                 name: build-and-push-production
                 built-image: << pipeline.parameters.registry >>/<< pipeline.parameters.final-image >>:${CIRCLE_SHA1}
                 build-target: production
+                # Reuse the builder stage that build-and-push-builder just pushed
+                cache-from: << pipeline.parameters.registry >>/<< pipeline.parameters.builder-image >>:${CIRCLE_SHA1}
                 cache-assets: true
                 cache-packs: false
                 docker-version: default
@@ -146,14 +148,149 @@ examples:
                 POSTGRES_DB: my_database
           working_directory: << pipeline.parameters.working-directory >>
           steps:
-            - run: 
-                name: Install Test Env Gems
-                command: RAILS_MASTER_KEY=${RAILS_PRODUCTION_KEY} bundle install --with=test
-                # We have to specify --with=test because the builder image is configured without test and dev
+            # Halts the test job when only Terraform, .github or docs changed
             - drydock/default-test-steps:
                 credentials-key-env-var: "RAILS_PRODUCTION_KEY"
 
 commands:
+  check-changed-paths:
+    description: |
+      Find the files that this commit changes and decide if the pipeline can skip this job.
+      The job can skip only when every changed file matches skip-paths. On the default
+      branch the commit is compared with its first parent (for a merge commit, that is
+      everything the merge brings in); on other branches with the merge base of the
+      default branch. When the diff cannot be computed, or no file changed (an empty
+      commit), the job does not skip.
+
+      Writes /tmp/drydock/skip (the base commit) when the job can skip, and
+      /tmp/drydock/default-branch when the default branch is known. It does not halt.
+    parameters:
+      skip-paths:
+        description: |
+          Space-separated patterns. An entry that ends in "/" matches every file below that
+          directory at the root of the repository. Other entries are shell patterns for the
+          full path ("*" also matches "/"). Empty: never skip.
+        type: string
+        default: "terraform/ .github/ docs/ *.md"
+      default-branch:
+        description: The default branch of the repository. Empty to find it from origin.
+        type: string
+        default: ""
+      path:
+        description: Directory of the git checkout
+        type: string
+        default: "."
+    steps:
+      - run:
+          name: Check for application changes
+          environment:
+            DRYDOCK_SKIP_PATHS: "<< parameters.skip-paths >>"
+            DRYDOCK_DEFAULT_BRANCH: "<< parameters.default-branch >>"
+            DRYDOCK_SOURCE_PATH: "<< parameters.path >>"
+          command: |
+            mkdir -p /tmp/drydock
+            rm -f /tmp/drydock/skip /tmp/drydock/default-branch /tmp/drydock/changed-files
+            run_job() { echo "Not skipping: $1"; exit 0; }
+
+            command -v git >/dev/null 2>&1 || run_job "git is not installed"
+            cd "$DRYDOCK_SOURCE_PATH" 2>/dev/null || run_job "no directory $DRYDOCK_SOURCE_PATH"
+            head=$(git rev-parse -q --verify 'HEAD^{commit}' 2>/dev/null) || run_job "no git checkout in $DRYDOCK_SOURCE_PATH"
+
+            default_branch="$DRYDOCK_DEFAULT_BRANCH"
+            if [ -z "$default_branch" ]; then
+              default_branch=$(git symbolic-ref -q --short refs/remotes/origin/HEAD 2>/dev/null | sed 's#^origin/##' || true)
+            fi
+            if [ -z "$default_branch" ]; then
+              default_branch=$(timeout 30 git ls-remote --symref origin HEAD 2>/dev/null | awk '$1 == "ref:" { sub("refs/heads/", "", $2); print $2; exit }' || true)
+            fi
+            if [ -n "$default_branch" ]; then echo "$default_branch" > /tmp/drydock/default-branch; fi
+            echo "Default branch: ${default_branch:-unknown}"
+
+            [ -n "$DRYDOCK_SKIP_PATHS" ] || run_job "skip-paths is empty"
+            [ -n "$default_branch" ] || run_job "cannot find the default branch"
+            [ -n "${CIRCLE_BRANCH:-}" ] || run_job "this pipeline is not for a branch"
+            [ -z "${CIRCLE_SHA1:-}" ] || [ "$head" = "$CIRCLE_SHA1" ] || run_job "checkout $head is not CIRCLE_SHA1 $CIRCLE_SHA1"
+
+            if [ "$CIRCLE_BRANCH" = "$default_branch" ]; then
+              base=$(git rev-parse -q --verify "$head^1" 2>/dev/null) || run_job "the commit has no parent"
+              echo "Comparing with the first parent $base"
+            else
+              if ! git rev-parse -q --verify "refs/remotes/origin/$default_branch" >/dev/null; then
+                timeout 120 git fetch -q origin "+refs/heads/$default_branch:refs/remotes/origin/$default_branch" || run_job "cannot fetch origin/$default_branch"
+              fi
+              base=$(git merge-base "$head" "refs/remotes/origin/$default_branch" 2>/dev/null) || run_job "no merge base with origin/$default_branch"
+              echo "Comparing with the merge base $base of origin/$default_branch"
+            fi
+            git -c core.quotepath=off diff --name-only --no-renames "$base" "$head" > /tmp/drydock/changed-files || run_job "git diff failed"
+
+            sort -u -o /tmp/drydock/changed-files /tmp/drydock/changed-files
+            [ -s /tmp/drydock/changed-files ] || run_job "no changed files"
+
+            set -f
+            while IFS= read -r file; do
+              matched=no
+              for pattern in $DRYDOCK_SKIP_PATHS; do
+                case "$pattern" in
+                  */) case "$file" in "$pattern"*) matched=yes ;; esac ;;
+                  *) case "$file" in $pattern) matched=yes ;; esac ;;
+                esac
+                if [ "$matched" = yes ]; then break; fi
+              done
+              if [ "$matched" = no ]; then
+                echo "Changed files:"; sed 's/^/  /' /tmp/drydock/changed-files
+                run_job "$file is not in skip-paths ($DRYDOCK_SKIP_PATHS)"
+              fi
+            done < /tmp/drydock/changed-files
+
+            echo "Changed files:"; sed 's/^/  /' /tmp/drydock/changed-files
+            echo "Every changed file is in skip-paths ($DRYDOCK_SKIP_PATHS): this job can skip."
+            echo "$base" > /tmp/drydock/skip
+
+  halt-if-only-skip-paths-changed:
+    description: |
+      Stop the job early, with success, when every file that the commit changes matches
+      skip-paths (by default Terraform, GitHub settings and docs). See check-changed-paths
+      for how the commit is compared. Run it as the first step of a job. Jobs that need
+      the job before them (for example a test job that runs in the image that
+      build-and-push makes) must also run it, because a halted job counts as a success.
+    parameters:
+      skip-paths:
+        description: Space-separated patterns; see check-changed-paths. Empty to never skip.
+        type: string
+        default: "terraform/ .github/ docs/ *.md"
+      default-branch:
+        description: The default branch of the repository. Empty to find it from origin.
+        type: string
+        default: ""
+      checkout:
+        description: Check out the code first (for jobs that do not check it out themselves)
+        type: boolean
+        default: false
+      path:
+        description: Directory of the git checkout. With checkout, the directory to check out to.
+        type: string
+        default: "."
+    steps:
+      - when:
+          condition: << parameters.skip-paths >>
+          steps:
+            - when:
+                condition: << parameters.checkout >>
+                steps:
+                  - checkout:
+                      path: << parameters.path >>
+            - check-changed-paths:
+                skip-paths: << parameters.skip-paths >>
+                default-branch: << parameters.default-branch >>
+                path: << parameters.path >>
+            - run:
+                name: Halt if only skip-paths changed
+                command: |
+                  if [ -f /tmp/drydock/skip ]; then
+                    echo "Only skip-paths changed: halting this job (success)."
+                    circleci-agent step halt
+                  fi
+
   setup-rancher-namespace:
     description: Set up Rancher namespace access and Rails credentials
     parameters:
@@ -223,7 +360,20 @@ commands:
         default: RAILS_TEST_KEY
         description: Envrionment Variable to use for the Rails Credentials Key for the Test Environment.
         type: string
+      skip-paths:
+        description: Space-separated patterns; see check-changed-paths. Empty to never skip.
+        type: string
+        default: "terraform/ .github/ docs/ *.md"
+      default-branch:
+        description: The default branch of the repository. Empty to find it from origin.
+        type: string
+        default: ""
     steps:
+      - halt-if-only-skip-paths-changed:
+          skip-paths: << parameters.skip-paths >>
+          default-branch: << parameters.default-branch >>
+          checkout: true
+          path: /tmp/drydock-src
       - run: 
           name: Install Test Env Gems
           command: RAILS_MASTER_KEY=$<< parameters.credentials-key-env-var >> bundle install --with=test
@@ -262,7 +412,20 @@ commands:
         default: RAILS_TEST_KEY
         description: Environment Variable to use for the Rails Credentials Key for the Test Environment.
         type: string
+      skip-paths:
+        description: Space-separated patterns; see check-changed-paths. Empty to never skip.
+        type: string
+        default: "terraform/ .github/ docs/ *.md"
+      default-branch:
+        description: The default branch of the repository. Empty to find it from origin.
+        type: string
+        default: ""
     steps:
+      - halt-if-only-skip-paths-changed:
+          skip-paths: << parameters.skip-paths >>
+          default-branch: << parameters.default-branch >>
+          checkout: true
+          path: /tmp/drydock-src
       - run: 
           name: Install Test Env Gems
           command: RAILS_MASTER_KEY=$<< parameters.credentials-key-env-var >> bundle install --with=test
@@ -293,8 +456,20 @@ jobs:
     description: |
       Use the application's custom dockerfile to build an image to a given target and then
       push to a private registry.
+
+      Caching: Docker layer caching (DLC) is off by default, because it costs 200 credits per
+      job. The build uses the BuildKit inline cache instead: it embeds cache metadata in the
+      pushed image (BUILDKIT_INLINE_CACHE=1) and reuses layers (--cache-from) from the image
+      that the default branch last pushed (tag cache-tag, pushed on each default-branch build),
+      from the images of the commit's parents (tagged with their SHA), and from the
+      cache-from images.
+
+      Skip: when every changed file matches skip-paths, the job reuses an earlier image for
+      this commit's tag (the image of the base commit, else the cache-tag image) and halts
+      without a build. If there is no earlier image, it builds as usual.
     docker:
       - image: cimg/base:current
+    resource_class: << parameters.resource-class >>
     parameters:
       dockerfile-path:
         description: Path to the directory containing a custom Dockerfile that should be used to build this project instead of just pulling the base image
@@ -314,6 +489,37 @@ jobs:
         description: The version of the docker engine
         type: string
         default: "" # Setting to blank so that we get the default CircleCI docker version (https://circleci.com/docs/2.0/building-docker-images/#docker-version)
+      docker-layer-caching:
+        description: |
+          Turn on CircleCI Docker layer caching. It costs 200 credits per job; the inline
+          cache is used either way. Turn it on only for a repo whose builds need it.
+        type: boolean
+        default: false
+      cache-tag:
+        description: |
+          Tag that each default-branch build also pushes, for the next builds to use as their
+          cache. Empty: the name of the default branch (for example "main").
+        type: string
+        default: ""
+      cache-from:
+        description: |
+          More images to use as cache, space-separated. For a production target built from
+          a builder stage, give the builder image of this commit, for example
+          registry.digitalocean.com/brandnewbox/APP-builder:${CIRCLE_SHA1}
+        type: string
+        default: ""
+      skip-paths:
+        description: Space-separated patterns; see check-changed-paths. Empty to never skip.
+        type: string
+        default: "terraform/ .github/ docs/ *.md"
+      default-branch:
+        description: The default branch of the repository. Empty to find it from origin.
+        type: string
+        default: ""
+      resource-class:
+        description: Resource class of the job (the remote Docker engine is billed at it too)
+        type: string
+        default: medium
       cache-assets:
         description: Whether or not to use circleCI cache on public/assets
         type: boolean
@@ -331,10 +537,63 @@ jobs:
         type: string
         default: /home/bnb/app
     steps:
-      - setup_remote_docker:
-          docker_layer_caching: true
-          version: << parameters.docker-version >>
       - checkout
+      - check-changed-paths:
+          skip-paths: << parameters.skip-paths >>
+          default-branch: << parameters.default-branch >>
+      - run:
+          name: Set image and cache names
+          command: |
+            image="<< parameters.built-image >>"
+            case "${image##*/}" in
+              *:*) repo="${image%:*}" ;;
+              *) repo="$image" ;;
+            esac
+            default_branch=$(cat /tmp/drydock/default-branch 2>/dev/null || true)
+            cache_tag="<< parameters.cache-tag >>"
+            cache_tag="${cache_tag:-$default_branch}"
+            # Branch names can hold characters that tags cannot
+            cache_tag=$(printf '%s' "$cache_tag" | tr -c 'A-Za-z0-9_.-' '-' | cut -c1-128)
+            {
+              echo "export DRYDOCK_IMAGE=\"$image\""
+              echo "export DRYDOCK_IMAGE_REPO=\"$repo\""
+              echo "export DRYDOCK_DEFAULT_BRANCH=\"$default_branch\""
+              echo "export DRYDOCK_CACHE_TAG=\"$cache_tag\""
+            } >> "$BASH_ENV"
+            echo "Image: $image"
+            echo "Cache image: ${cache_tag:+$repo:$cache_tag}"
+      - run:
+          name: Reuse an earlier image if only skip-paths changed
+          command: |
+            [ -f /tmp/drydock/skip ] || { echo "Application files changed: building."; exit 0; }
+            base=$(cat /tmp/drydock/skip)
+            # imagetools talks to the registry directly: no Docker engine is necessary.
+            mkdir -p ~/.docker
+            [ -s ~/.docker/config.json ] || echo '{}' > ~/.docker/config.json
+            auth=$(printf '%s:%s' "$PRIVATE_REGISTRY_USERNAME" "$PRIVATE_REGISTRY_PASSWORD" | base64 | tr -d '\n')
+            jq --arg registry "<< parameters.registry >>" --arg auth "$auth" '.auths[$registry].auth = $auth' \
+              ~/.docker/config.json > ~/.docker/config.json.new && mv ~/.docker/config.json.new ~/.docker/config.json
+            for source in "$DRYDOCK_IMAGE_REPO:$base" ${DRYDOCK_CACHE_TAG:+"$DRYDOCK_IMAGE_REPO:$DRYDOCK_CACHE_TAG"}; do
+              if docker buildx imagetools inspect "$source" > /dev/null 2>&1; then
+                if docker buildx imagetools create --tag "$DRYDOCK_IMAGE" "$source"; then
+                  echo "Tagged $source as $DRYDOCK_IMAGE: no build is necessary."
+                  exit 0
+                fi
+              fi
+              echo "Cannot reuse $source"
+            done
+            echo "No earlier image to reuse: building."
+            rm -f /tmp/drydock/skip
+      - run:
+          name: Halt if only skip-paths changed
+          command: |
+            if [ -f /tmp/drydock/skip ]; then
+              echo "Only skip-paths changed: halting this job (success)."
+              circleci-agent step halt
+            fi
+      - setup_remote_docker:
+          docker_layer_caching: << parameters.docker-layer-caching >>
+          version: << parameters.docker-version >>
       - when:
           condition: << parameters.cache-assets >>
           steps:
@@ -352,13 +611,31 @@ jobs:
                   - v2-pack-cache-{{ .Branch }}
                   - v2-pack-cache
       - run:
-          name: Build the builder image
+          name: Log into private registry
           command: |
-            docker build --target << parameters.build-target >> \
+            echo "$PRIVATE_REGISTRY_PASSWORD" | docker login -u "$PRIVATE_REGISTRY_USERNAME" --password-stdin << parameters.registry >>
+      - run:
+          name: Build the image
+          command: |
+            cache_from=""
+            add_cache() { cache_from="$cache_from --cache-from $1"; echo "Cache source: $1"; }
+            [ -z "$DRYDOCK_CACHE_TAG" ] || add_cache "$DRYDOCK_IMAGE_REPO:$DRYDOCK_CACHE_TAG"
+            # The parents of this commit: the branch's previous build, and for a merge
+            # commit also the tip of the merged branch. Images that do not exist are ignored.
+            for parent in $(git rev-parse -q --verify 'HEAD^1' 2>/dev/null) $(git rev-parse -q --verify 'HEAD^2' 2>/dev/null); do
+              add_cache "$DRYDOCK_IMAGE_REPO:$parent"
+            done
+            for extra in << parameters.cache-from >>; do add_cache "$extra"; done
+            DOCKER_BUILDKIT=1 docker build --progress=plain --target << parameters.build-target >> \
+            --build-arg BUILDKIT_INLINE_CACHE=1 \
+            $cache_from \
             << parameters.build-args >> \
-            --tag << parameters.built-image >> \
+            --tag "$DRYDOCK_IMAGE" \
             --file << parameters.dockerfile-path >> \
-            .
+            . 2>&1 | tee /tmp/drydock/build.log
+            steps=$(grep -oE '^#[0-9]+ \[[^]]*\]' /tmp/drydock/build.log | grep -v internal | sort -u | wc -l)
+            cached=$(grep -oE '^#[0-9]+ CACHED' /tmp/drydock/build.log | sort -u | wc -l)
+            echo "Inline cache: $cached cached of $steps build steps"
       - when:
           condition: << parameters.cache-assets >>
           steps:
@@ -366,7 +643,7 @@ jobs:
                 name: Copy Compiled Assets From Built Image
                 command: |
                   rm -rf public/assets
-                  containerId=$(docker create << parameters.built-image >>)
+                  containerId=$(docker create "$DRYDOCK_IMAGE")
                   docker cp $containerId:<<parameters.working-directory>>/public/assets public/assets
                   docker rm -v $containerId
                   rm -rf public/assets/assets
@@ -382,7 +659,7 @@ jobs:
                 name: Copy Compiled Packs From Built Image
                 command: |
                   rm -rf public/packs
-                  containerId=$(docker create << parameters.built-image >>)
+                  containerId=$(docker create "$DRYDOCK_IMAGE")
                   docker cp $containerId:<<parameters.working-directory>>/public/packs public/packs
                   docker rm -v $containerId
                   rm -rf public/packs/packs
@@ -392,13 +669,13 @@ jobs:
                   - public/packs
                 key: v2-pack-cache-{{ .Branch }}-{{ .Revision }}
       - run:
-          name: Log into private registry
-          command: |
-            docker login -u $PRIVATE_REGISTRY_USERNAME -p $PRIVATE_REGISTRY_PASSWORD << parameters.registry >>
-      - run:
           name: Push the built image
           command: |
-            docker push << parameters.built-image >>
+            docker push "$DRYDOCK_IMAGE"
+            if [ -n "$DRYDOCK_CACHE_TAG" ] && [ -n "$DRYDOCK_DEFAULT_BRANCH" ] && [ "${CIRCLE_BRANCH:-}" = "$DRYDOCK_DEFAULT_BRANCH" ]; then
+              docker tag "$DRYDOCK_IMAGE" "$DRYDOCK_IMAGE_REPO:$DRYDOCK_CACHE_TAG"
+              docker push "$DRYDOCK_IMAGE_REPO:$DRYDOCK_CACHE_TAG"
+            fi
 
   run-migrations:
     description: |
@@ -406,7 +683,20 @@ jobs:
       template deployment's pod spec, before rolling out deployments.
     docker:
       - image: cimg/python:3.8.0
+    resource_class: << parameters.resource-class >>
     parameters:
+      resource-class:
+        description: Resource class of the job
+        type: string
+        default: small
+      skip-paths:
+        description: Space-separated patterns; see check-changed-paths. Empty to never skip.
+        type: string
+        default: "terraform/ .github/ docs/ *.md"
+      default-branch:
+        description: The default branch of the repository. Empty to find it from origin.
+        type: string
+        default: ""
       rancher-context:
         description: Rancher context
         type: string
@@ -446,6 +736,10 @@ jobs:
         type: string
         default: "35m"
     steps:
+      - halt-if-only-skip-paths-changed:
+          skip-paths: << parameters.skip-paths >>
+          default-branch: << parameters.default-branch >>
+          checkout: true
       - setup-rancher-namespace:
           rancher-context: << parameters.rancher-context >>
           rancher-namespace: << parameters.rancher-namespace >>
@@ -511,7 +805,20 @@ jobs:
   create-deployment:
     docker:
       - image: cimg/python:3.8.0
+    resource_class: << parameters.resource-class >>
     parameters:
+      resource-class:
+        description: Resource class of the job
+        type: string
+        default: small
+      skip-paths:
+        description: Space-separated patterns; see check-changed-paths. Empty to never skip.
+        type: string
+        default: "terraform/ .github/ docs/ *.md"
+      default-branch:
+        description: The default branch of the repository. Empty to find it from origin.
+        type: string
+        default: ""
       rancher-context:
         description: Rancher context
         type: string
@@ -548,6 +855,10 @@ jobs:
         description: The service account to add the image pull secrets
         type: string
     steps:
+      - halt-if-only-skip-paths-changed:
+          skip-paths: << parameters.skip-paths >>
+          default-branch: << parameters.default-branch >>
+          checkout: true
       - setup-rancher-namespace:
           rancher-context: << parameters.rancher-context >>
           rancher-namespace: << parameters.rancher-namespace >>
@@ -561,6 +872,12 @@ jobs:
   run-danger:
     docker:
       - image: cimg/ruby:3.3
+    resource_class: << parameters.resource-class >>
+    parameters:
+      resource-class:
+        description: Resource class of the job
+        type: string
+        default: small
     steps:
       - checkout
       - run:
@@ -581,7 +898,20 @@ jobs:
       SENTRY_CLI_VERSION environment variable (set it in the context), else 4.6.0.
     docker:
       - image: cimg/node:lts
+    resource_class: << parameters.resource-class >>
     parameters:
+      resource-class:
+        description: Resource class of the job
+        type: string
+        default: small
+      skip-paths:
+        description: Space-separated patterns; see check-changed-paths. Empty to never skip.
+        type: string
+        default: "terraform/ .github/ docs/ *.md"
+      default-branch:
+        description: The default branch of the repository. Empty to find it from origin.
+        type: string
+        default: ""
       sentry-project:
         description: The name of the project in Sentry
         type: string
@@ -597,6 +927,9 @@ jobs:
         default: ""
     steps:
       - checkout
+      - halt-if-only-skip-paths-changed:
+          skip-paths: << parameters.skip-paths >>
+          default-branch: << parameters.default-branch >>
       - run:
           name: Install Sentry CLI
           command: |
