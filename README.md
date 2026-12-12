@@ -119,6 +119,8 @@ For a `production` target that copies from a builder stage, give the builder ima
 
 The build log ends with `Inline cache: N cached of M build steps`. The first build after the upgrade has no cache data to use, so it is slower. The builds after it use the cache.
 
+The inline cache costs time: the build downloads the cached layers from the registry, and the push is slower than with DLC. In the integrity-truck pilot, a builder job took about 4–5 minutes on `medium` (about 45 credits), not about 2 minutes on `large` with DLC (about 240 credits).
+
 If a repo needs DLC, set `docker-layer-caching: true` on its `build-and-push` jobs.
 
 ## Skip when only Terraform, GitHub settings or docs change
