@@ -155,24 +155,13 @@ examples:
 commands:
   check-changed-paths:
     description: |
-      Find the files that this commit changes and decide if the pipeline can skip this job.
-      The job can skip only when every changed file matches skip-paths. The commit is
-      compared with what is already built or deployed, so that the changes of a failed or
-      skipped earlier pipeline are never left out:
+      Decide if this job can skip, on a branch that is not the default branch. The job can
+      skip only when every file that the branch changes since its merge base with the
+      default branch matches skip-paths. On the default branch nothing ever skips. A job
+      never skips when the diff cannot be computed or when no file changed (an empty
+      branch).
 
-      - deployed-commit-file: with the commit that the deployment runs now (deploy,
-        migrate and Sentry jobs).
-      - image: with the nearest earlier commit (first parents, at most 50) that has an
-        image in the registry (build-and-push).
-      - On other branches than the default branch, also with the merge base of the
-        default branch. With neither of the two above, only with the merge base.
-
-      On the default branch, a job that has neither of the two never skips (for example
-      the test job: an image in the registry does not show that its tests passed). A job
-      never skips when the lookup or the diff fails, when nothing is found, or when no file
-      changed (an empty commit).
-
-      Writes /tmp/drydock/skip (the commit compared with) when the job can skip, and
+      Writes /tmp/drydock/skip (the merge base) when the job can skip, and
       /tmp/drydock/default-branch when the default branch is known. It does not halt.
     parameters:
       skip-paths:
@@ -190,17 +179,6 @@ commands:
         description: Directory of the git checkout
         type: string
         default: "."
-      image:
-        description: |
-          Registry/name[:tag] of the image that this job makes or uses (the tag is ignored).
-          The job compares with the nearest earlier commit that has an image there. Uses
-          PRIVATE_REGISTRY_USERNAME and PRIVATE_REGISTRY_PASSWORD.
-        type: string
-        default: ""
-      deployed-commit-file:
-        description: File that holds the commit that the deployment runs now
-        type: string
-        default: ""
     steps:
       - run:
           name: Check for application changes
@@ -208,8 +186,6 @@ commands:
             DRYDOCK_SKIP_PATHS: "<< parameters.skip-paths >>"
             DRYDOCK_DEFAULT_BRANCH: "<< parameters.default-branch >>"
             DRYDOCK_SOURCE_PATH: "<< parameters.path >>"
-            DRYDOCK_IMAGE: "<< parameters.image >>"
-            DRYDOCK_DEPLOYED_COMMIT_FILE: "<< parameters.deployed-commit-file >>"
           command: |
             mkdir -p /tmp/drydock
             rm -f /tmp/drydock/skip /tmp/drydock/default-branch /tmp/drydock/changed-files
@@ -232,68 +208,15 @@ commands:
             [ -n "$DRYDOCK_SKIP_PATHS" ] || run_job "skip-paths is empty"
             [ -n "$default_branch" ] || run_job "cannot find the default branch"
             [ -n "${CIRCLE_BRANCH:-}" ] || run_job "this pipeline is not for a branch"
+            [ "$CIRCLE_BRANCH" != "$default_branch" ] || run_job "this is the default branch: nothing skips there"
             [ -z "${CIRCLE_SHA1:-}" ] || [ "$head" = "$CIRCLE_SHA1" ] || run_job "checkout $head is not CIRCLE_SHA1 $CIRCLE_SHA1"
 
-            built=""
-            # 1. Find the commit that is already built or deployed. Compare with it, so that the
-            #    changes of a failed or skipped earlier pipeline are never left out.
-            if [ -n "$DRYDOCK_DEPLOYED_COMMIT_FILE" ]; then
-              built=$(cat "$DRYDOCK_DEPLOYED_COMMIT_FILE" 2>/dev/null || true)
-              case "$built" in
-                *[!0-9a-f]*|"") run_job "the deployed commit is not known (${built:-no image tag})" ;;
-              esac
-              [ "${#built}" -eq 40 ] || run_job "the deployed image tag $built is not a commit SHA"
-              if ! git cat-file -e "$built^{commit}" 2>/dev/null; then
-                timeout 120 git fetch -q origin "$built" 2>/dev/null || true
-              fi
-              git cat-file -e "$built^{commit}" 2>/dev/null || run_job "the deployed commit $built is not in the repository"
-              echo "Comparing with the deployed commit $built"
-            elif [ -n "$DRYDOCK_IMAGE" ]; then
-              repo="$DRYDOCK_IMAGE"
-              case "${repo##*/}" in *:*) repo="${repo%:*}" ;; esac
-              host="${repo%%/*}"; path="${repo#*/}"
-              # Registry token (Bearer challenge), when the registry asks for one
-              challenge=$(curl -sS -m 20 -o /dev/null -D - "https://$host/v2/" 2>/dev/null | tr -d '\r' | grep -i '^www-authenticate:' || true)
-              realm=$(printf '%s' "$challenge" | sed -n 's/.*realm="\([^"]*\)".*/\1/p')
-              service=$(printf '%s' "$challenge" | sed -n 's/.*service="\([^"]*\)".*/\1/p')
-              token=""
-              if [ -n "$realm" ]; then
-                response=$(curl -fsS -m 20 ${PRIVATE_REGISTRY_USERNAME:+-u "$PRIVATE_REGISTRY_USERNAME:$PRIVATE_REGISTRY_PASSWORD"} -G "$realm" \
-                  --data-urlencode "service=$service" --data-urlencode "scope=repository:$path:pull" 2>/dev/null) || run_job "cannot get a token from $realm"
-                token=$(printf '%s' "$response" | grep -o '"\(access_\)\{0,1\}token" *: *"[^"]*"' | head -1 | sed 's/.*"\([^"]*\)"$/\1/')
-                [ -n "$token" ] || run_job "no token in the answer from $realm"
-              fi
-              accept="application/vnd.oci.image.index.v1+json,application/vnd.docker.distribution.manifest.list.v2+json"
-              accept="$accept,application/vnd.oci.image.manifest.v1+json,application/vnd.docker.distribution.manifest.v2+json"
-              built=""
-              for commit in $(git rev-list --first-parent --max-count=50 "$head^1" 2>/dev/null); do
-                code=$(curl -sS -m 20 -o /dev/null -w '%{http_code}' ${token:+-H "Authorization: Bearer $token"} -H "Accept: $accept" \
-                  "https://$host/v2/$path/manifests/$commit" 2>/dev/null) || code=000
-                case "$code" in
-                  200) built="$commit"; break ;;
-                  404) echo "No image $repo:$commit" ;;
-                  *) run_job "the registry lookup of $repo:$commit failed (HTTP $code)" ;;
-                esac
-              done
-              [ -n "$built" ] || run_job "no earlier commit (50 at most, first parents) has an image in $repo"
-              echo "Comparing with $built, the nearest earlier commit with an image in $repo"
-            elif [ "$CIRCLE_BRANCH" = "$default_branch" ]; then
-              run_job "on the default branch a job skips only when it can compare with a built image or the deployed commit"
+            if ! git rev-parse -q --verify "refs/remotes/origin/$default_branch" >/dev/null; then
+              timeout 120 git fetch -q origin "+refs/heads/$default_branch:refs/remotes/origin/$default_branch" || run_job "cannot fetch origin/$default_branch"
             fi
-            : > /tmp/drydock/changed-files
-            if [ -n "$built" ]; then
-              git -c core.quotepath=off diff --name-only --no-renames "$built" "$head" > /tmp/drydock/changed-files || run_job "git diff failed"
-            fi
-
-            # 2. On other branches, also compare with the merge base of the default branch.
-            if [ "$CIRCLE_BRANCH" != "$default_branch" ]; then
-              if ! git rev-parse -q --verify "refs/remotes/origin/$default_branch" >/dev/null; then
-                timeout 120 git fetch -q origin "+refs/heads/$default_branch:refs/remotes/origin/$default_branch" || run_job "cannot fetch origin/$default_branch"
-              fi
-              base=$(git merge-base "$head" "refs/remotes/origin/$default_branch" 2>/dev/null) || run_job "no merge base with origin/$default_branch"
-              echo "Also comparing with the merge base $base of origin/$default_branch"
-              git -c core.quotepath=off diff --name-only --no-renames "$base" "$head" >> /tmp/drydock/changed-files || run_job "git diff failed"
-            fi
+            base=$(git merge-base "$head" "refs/remotes/origin/$default_branch" 2>/dev/null) || run_job "no merge base with origin/$default_branch"
+            echo "Comparing with the merge base $base of origin/$default_branch"
+            git -c core.quotepath=off diff --name-only --no-renames "$base" "$head" > /tmp/drydock/changed-files || run_job "git diff failed"
 
             sort -u -o /tmp/drydock/changed-files /tmp/drydock/changed-files
             [ -s /tmp/drydock/changed-files ] || run_job "no changed files"
@@ -316,13 +239,13 @@ commands:
 
             echo "Changed files:"; sed 's/^/  /' /tmp/drydock/changed-files
             echo "Every changed file is in skip-paths ($DRYDOCK_SKIP_PATHS): this job can skip."
-            echo "${built:-$base}" > /tmp/drydock/skip
+            echo "$base" > /tmp/drydock/skip
 
   halt-if-only-skip-paths-changed:
     description: |
-      Stop the job early, with success, when every file changed since the built or deployed
-      commit matches skip-paths (by default Terraform, GitHub settings and docs). See
-      check-changed-paths for how the commit is compared. Run it as the first step of a job. Jobs that need
+      Stop the job early, with success, on a branch that is not the default branch, when
+      every file that the branch changes matches skip-paths (by default Terraform, GitHub
+      settings and docs). See check-changed-paths. Run it as the first step of a job. Jobs that need
       the job before them (for example a test job that runs in the image that
       build-and-push makes) must also run it, because a halted job counts as a success.
     parameters:
@@ -342,14 +265,6 @@ commands:
         description: Directory of the git checkout. With checkout, the directory to check out to.
         type: string
         default: "."
-      image:
-        description: See check-changed-paths
-        type: string
-        default: ""
-      deployed-commit-file:
-        description: See check-changed-paths
-        type: string
-        default: ""
     steps:
       - when:
           condition: << parameters.skip-paths >>
@@ -363,8 +278,6 @@ commands:
                 skip-paths: << parameters.skip-paths >>
                 default-branch: << parameters.default-branch >>
                 path: << parameters.path >>
-                image: << parameters.image >>
-                deployed-commit-file: << parameters.deployed-commit-file >>
             - run:
                 name: Halt if only skip-paths changed
                 command: |
@@ -372,56 +285,6 @@ commands:
                     echo "Only skip-paths changed: halting this job (success)."
                     circleci-agent step halt
                   fi
-
-  rancher-login:
-    description: Install the Rancher CLI and kubectl, and log in to Rancher
-    parameters:
-      rancher-context:
-        description: Rancher context
-        type: string
-    steps:
-      - rancher2_cli/install
-      - rancher2_cli/initialize:
-          rancher-token: RANCHER_TOKEN
-          rancher-server-url: RANCHER_SERVER_URL
-          rancher-context: << parameters.rancher-context >>
-      # Gotta have kubectl for any `rancher kubectl` commands
-      - kubernetes/install-kubectl
-
-  find-deployed-commit:
-    description: |
-      Write the commit that a workload runs now (the tag of its image) to
-      /tmp/drydock-deployed-commit. Empty when it cannot be read. Needs rancher-login.
-    parameters:
-      rancher-namespace:
-        description: Rancher namespace
-        type: string
-      workload:
-        description: Workload, as type/name (for example deployment/rails-puma-deployment)
-        type: string
-      container:
-        description: Container name. Empty for the first container.
-        type: string
-        default: ""
-    steps:
-      - run:
-          name: Find the deployed commit
-          command: |
-            container="<< parameters.container >>"
-            if [ -n "$container" ]; then
-              selector="{.spec.template.spec.containers[?(@.name==\"$container\")].image}"
-            else
-              selector="{.spec.template.spec.containers[0].image}"
-            fi
-            image=$(rancher kubectl -n << parameters.rancher-namespace >> get << parameters.workload >> -o jsonpath="$selector" 2>/dev/null || true)
-            tag="${image##*/}"
-            case "$tag" in
-              *@*) tag="" ;;
-              *:*) tag="${tag##*:}" ;;
-              *) tag="" ;;
-            esac
-            echo "<< parameters.workload >> runs ${image:-an unknown image}"
-            printf '%s' "$tag" > /tmp/drydock-deployed-commit
 
   setup-rancher-namespace:
     description: Set up Rancher namespace access and Rails credentials
@@ -445,16 +308,14 @@ commands:
         default: default
         description: The service account to add the image pull secrets
         type: string
-      login:
-        description: Install the Rancher CLI and kubectl and log in (false when rancher-login already ran)
-        type: boolean
-        default: true
     steps:
-      - when:
-          condition: << parameters.login >>
-          steps:
-            - rancher-login:
-                rancher-context: << parameters.rancher-context >>
+      - rancher2_cli/install
+      - rancher2_cli/initialize:
+          rancher-token: RANCHER_TOKEN
+          rancher-server-url: RANCHER_SERVER_URL
+          rancher-context: << parameters.rancher-context >>
+      # Gotta have kubectl for any `rancher kubectl` commands
+      - kubernetes/install-kubectl
       # Give rancher access to DO registry using API
       - run:
           name: Create Docker registry secret for DigitalOcean registry
@@ -598,10 +459,11 @@ jobs:
       from the images of the commit's parents (tagged with their SHA), and from the
       cache-from images.
 
-      Skip: the job compares the commit with the nearest earlier commit that has an image
-      in the registry (see check-changed-paths). When every file changed since then matches
-      skip-paths, it tags that image as this commit's image and halts without a build. If
-      the lookup or the tag fails, it builds as usual.
+      Skip: on a branch that is not the default branch, when every file that the branch
+      changes matches skip-paths, the job tags the image of the merge base as this commit's
+      image (so that a test job that runs in this image can start) and halts without a
+      build. If that image does not exist or the tag fails, it builds as usual. On the
+      default branch it always builds.
     docker:
       - image: cimg/base:current
     resource_class: << parameters.resource-class >>
@@ -676,7 +538,6 @@ jobs:
       - check-changed-paths:
           skip-paths: << parameters.skip-paths >>
           default-branch: << parameters.default-branch >>
-          image: << parameters.built-image >>
       - run:
           name: Set image and cache names
           command: |
@@ -730,7 +591,7 @@ jobs:
                 --data-binary @/tmp/drydock/manifest -o /dev/null "https://$host/v2/$path/manifests/$2"
             }
             target_tag="${DRYDOCK_IMAGE##*:}"
-            # Only the image of the commit compared with: its application files are the same.
+            # The merge base has the same application files as this commit.
             for tag in "$base"; do
               source="$DRYDOCK_IMAGE_REPO:$tag"
               if registry_retag "$tag" "$target_tag"; then
@@ -860,14 +721,6 @@ jobs:
         description: Resource class of the job
         type: string
         default: small
-      skip-paths:
-        description: Space-separated patterns; see check-changed-paths. Empty to never skip.
-        type: string
-        default: "terraform/ .github/ docs/ *.md"
-      default-branch:
-        description: The default branch of the repository. Empty to find it from origin.
-        type: string
-        default: ""
       rancher-context:
         description: Rancher context
         type: string
@@ -907,22 +760,7 @@ jobs:
         type: string
         default: "35m"
     steps:
-      - rancher-login:
-          rancher-context: << parameters.rancher-context >>
-      - when:
-          condition: << parameters.skip-paths >>
-          steps:
-            - checkout
-            # The template deployment runs the image that was last migrated and deployed
-            - find-deployed-commit:
-                rancher-namespace: << parameters.rancher-namespace >>
-                workload: deployment/<< parameters.template-deployment >>
-      - halt-if-only-skip-paths-changed:
-          skip-paths: << parameters.skip-paths >>
-          default-branch: << parameters.default-branch >>
-          deployed-commit-file: /tmp/drydock-deployed-commit
       - setup-rancher-namespace:
-          login: false
           rancher-context: << parameters.rancher-context >>
           rancher-namespace: << parameters.rancher-namespace >>
           service-account: << parameters.service-account >>
@@ -993,14 +831,6 @@ jobs:
         description: Resource class of the job
         type: string
         default: small
-      skip-paths:
-        description: Space-separated patterns; see check-changed-paths. Empty to never skip.
-        type: string
-        default: "terraform/ .github/ docs/ *.md"
-      default-branch:
-        description: The default branch of the repository. Empty to find it from origin.
-        type: string
-        default: ""
       rancher-context:
         description: Rancher context
         type: string
@@ -1037,22 +867,7 @@ jobs:
         description: The service account to add the image pull secrets
         type: string
     steps:
-      - rancher-login:
-          rancher-context: << parameters.rancher-context >>
-      - when:
-          condition: << parameters.skip-paths >>
-          steps:
-            - checkout
-            - find-deployed-commit:
-                rancher-namespace: << parameters.rancher-namespace >>
-                workload: << parameters.rancher-workload-type >>/<< parameters.rancher-deployment >>
-                container: << parameters.rancher-container >>
-      - halt-if-only-skip-paths-changed:
-          skip-paths: << parameters.skip-paths >>
-          default-branch: << parameters.default-branch >>
-          deployed-commit-file: /tmp/drydock-deployed-commit
       - setup-rancher-namespace:
-          login: false
           rancher-context: << parameters.rancher-context >>
           rancher-namespace: << parameters.rancher-namespace >>
           service-account: << parameters.service-account >>
@@ -1097,14 +912,6 @@ jobs:
         description: Resource class of the job
         type: string
         default: small
-      skip-paths:
-        description: Space-separated patterns; see check-changed-paths. Empty to never skip.
-        type: string
-        default: "terraform/ .github/ docs/ *.md"
-      default-branch:
-        description: The default branch of the repository. Empty to find it from origin.
-        type: string
-        default: ""
       sentry-project:
         description: The name of the project in Sentry
         type: string
@@ -1120,24 +927,6 @@ jobs:
         default: ""
     steps:
       - checkout
-      - when:
-          condition: << parameters.skip-paths >>
-          steps:
-            - run:
-                name: Find the last release deployed to the environment
-                command: |
-                  # Releases are newest first. The version is the commit (sentry release propose-version).
-                  url="${SENTRY_URL:-https://sentry.io}"
-                  version=$(curl -fsS -m 30 -H "Authorization: Bearer $SENTRY_AUTH_TOKEN" \
-                    "${url%/}/api/0/projects/$SENTRY_ORG/<< parameters.sentry-project >>/releases/?per_page=50" 2>/dev/null \
-                    | jq -r --arg env "<< parameters.sentry-environment >>" \
-                      'first(.[] | select(.lastDeploy != null and .lastDeploy.environment == $env) | .version) // empty' 2>/dev/null || true)
-                  echo "Last release deployed to << parameters.sentry-environment >>: ${version:-unknown}"
-                  printf '%s' "$version" > /tmp/drydock-deployed-commit
-      - halt-if-only-skip-paths-changed:
-          skip-paths: << parameters.skip-paths >>
-          default-branch: << parameters.default-branch >>
-          deployed-commit-file: /tmp/drydock-deployed-commit
       - run:
           name: Install Sentry CLI
           command: |

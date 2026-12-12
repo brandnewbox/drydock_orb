@@ -123,48 +123,27 @@ The inline cache costs time: the build downloads the cached layers from the regi
 
 If a repo needs DLC, set `docker-layer-caching: true` on its `build-and-push` jobs.
 
-## Skip when only Terraform, GitHub settings or docs change
+## Skip branch builds when only Terraform, GitHub settings or docs change
 
-The orb's jobs first compare the commit with what is already built or deployed. If every file changed since then matches `skip-paths`, the job stops at once with success (`circleci-agent step halt`). The default `skip-paths` is `terraform/ .github/ docs/ *.md`:
+On a branch that is not the default branch, `build-and-push` and the test steps first compare the branch with its merge base with the default branch. If every changed file matches `skip-paths`, the job stops at once with success (`circleci-agent step halt`). The default `skip-paths` is `terraform/ .github/ docs/ *.md`:
 
 - An entry that ends in `/` matches every file below that directory, at the root of the repository.
 - Other entries are shell patterns for the full path. `*` also matches `/`, so `*.md` matches Markdown files in all directories.
+- Renames count as two changes (the old path and the new path).
 
-What each job compares with:
+**On the default branch nothing skips.** Build, test, migrate, deploy and Sentry always run there. The deploy jobs (`run-migrations`, `create-deployment`, `notify-sentry-deploy`) never skip, on any branch, so a staging branch always deploys.
 
-| Job | Compared with |
-|---|---|
-| `build-and-push` | The nearest earlier commit (first parents, at most 50) that has an image in the registry (`<image>:<sha>`). |
-| `run-migrations` | The commit that `template-deployment` runs now (the tag of its first container's image). |
-| `create-deployment` | The commit that `rancher-container` in the workload runs now. |
-| `notify-sentry-deploy` | The newest Sentry release of the project whose last deploy is in `sentry-environment`. |
-| `default-test-steps`, `default-test-steps-parallel` | Nothing on the default branch: the tests never skip there, because an image in the registry does not show that its tests passed. |
+A job also never skips when the diff cannot be computed (no git, a shallow clone, no merge base, the default branch is not known), or when the branch changes no file.
 
-On other branches than the default branch, each job also compares with the merge base of the default branch, so a branch skips only when the whole branch changes only skip paths. The test steps on a branch compare only with the merge base.
+Which jobs skip on a branch, and how:
 
-Because each job compares with what is built or deployed, the changes of an earlier pipeline that failed or that was not run (for example several commits pushed at once) are never left out: the next pipeline builds and deploys them, even when its own commit changes only Terraform.
-
-A job never skips when:
-
-- the registry lookup fails, or no earlier commit has an image;
-- the deployed image tag is not a commit SHA, or the commit is not in the repository;
-- the diff cannot be computed (no git, a shallow clone, no merge base, the default branch is not known);
-- no file changed. So an empty commit always runs the full pipeline.
-
-Renames count as two changes (the old path and the new path).
-
-Which jobs skip, and how:
-
-- `build-and-push`: it does not build. It tags the image of the commit it compared with as this commit's image, so that jobs that use the image (for example your `test` job) can start. If that fails, it builds as usual.
-- `run-migrations`, `create-deployment`, `notify-sentry-deploy`: they log in, check out the code, read the deployed commit, compare and halt. So a Terraform-only merge to `main` does not redeploy the same code.
-- `default-test-steps` and `default-test-steps-parallel`: on a branch, they check out the code to `/tmp/drydock-src` and halt. Put them first in your `test` job. The test image must have `git`; if it does not, the tests run as usual.
+- `build-and-push`: it does not build. It tags the image of the merge base (`<image>:<merge-base SHA>`) as this commit's image, because the app's `test` job runs in `<builder image>:${CIRCLE_SHA1}` and cannot start without it. If the merge base has no image, or the tag fails, it builds as usual.
+- `default-test-steps` and `default-test-steps-parallel`: they check out the code to `/tmp/drydock-src`, compare and halt. Put them first in your `test` job. The test image must have `git`; if it does not, the tests run as usual.
 - `run-danger` does not skip.
-
-Each job that halts is marked successful, and the jobs after it still start. That is why each job checks for itself.
 
 To change the patterns, set `skip-paths` on the job (or on `default-test-steps`). To turn the skip off, set `skip-paths: ""`. If the default branch cannot be found from `origin`, set `default-branch`.
 
-The `halt-if-only-skip-paths-changed` command is available for your own jobs. Give it `image` or `deployed-commit-file` (see `check-changed-paths`), and `checkout: true` in a job that does not check out the code.
+The `halt-if-only-skip-paths-changed` command is available for your own jobs. Use `checkout: true` in a job that does not check out the code.
 
 ## Resource classes
 
