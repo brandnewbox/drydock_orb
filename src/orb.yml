@@ -202,6 +202,12 @@ commands:
             if [ -z "$default_branch" ]; then
               default_branch=$(timeout 30 git ls-remote --symref origin HEAD 2>/dev/null | awk '$1 == "ref:" { sub("refs/heads/", "", $2); print $2; exit }' || true)
             fi
+            if [ -z "$default_branch" ]; then
+              # Without ssh (CircleCI's native git client) origin cannot be asked: use the fetched refs
+              for candidate in main master; do
+                if git rev-parse -q --verify "refs/remotes/origin/$candidate" >/dev/null; then default_branch="$candidate"; break; fi
+              done
+            fi
             if [ -n "$default_branch" ]; then echo "$default_branch" > /tmp/drydock/default-branch; fi
             echo "Default branch: ${default_branch:-unknown}"
 
