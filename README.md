@@ -123,23 +123,34 @@ The inline cache costs time: the build downloads the cached layers from the regi
 
 If a repo needs DLC, set `docker-layer-caching: true` on its `build-and-push` jobs.
 
-## Skip branch builds when only Terraform, GitHub settings or docs change
+## Skip when only Terraform, GitHub settings or docs change
 
-On a branch that is not the default branch, `build-and-push` and the test steps first compare the branch with its merge base with the default branch. If every changed file matches `skip-paths`, the job stops at once with success (`circleci-agent step halt`). The default `skip-paths` is `terraform/ .github/ docs/ *.md`:
+The orb's jobs first compare the commit with what came before it. If every changed file matches `skip-paths`, the job stops at once with success (`circleci-agent step halt`). The default `skip-paths` is `terraform/ .github/ docs/ *.md`:
 
 - An entry that ends in `/` matches every file below that directory, at the root of the repository.
 - Other entries are shell patterns for the full path. `*` also matches `/`, so `*.md` matches Markdown files in all directories.
 - Renames count as two changes (the old path and the new path).
 
-**On the default branch nothing skips.** Build, test, migrate, deploy and Sentry always run there. The deploy jobs (`run-migrations`, `create-deployment`, `notify-sentry-deploy`) never skip, on any branch, so a staging branch always deploys.
+What the commit is compared with:
 
-A job also never skips when the diff cannot be computed (no git, a shallow clone, no merge base, the default branch is not known), or when the branch changes no file.
+- On the default branch: its first parent. A PR merge is its own push and pipeline, so the first parent is the previous state of `main`, and the diff is everything the PR brings in. An earlier app merge has its own pipeline, which builds and deploys it.
+- On other branches: the merge base with the default branch, so a branch skips only when the whole branch changes only skip paths.
 
-Which jobs skip on a branch, and how:
+A job never skips when the diff cannot be computed (no parent in the checkout, a shallow clone, no merge base, the default branch is not known), or when no file changed. So an empty commit always runs the full pipeline.
 
-- `build-and-push`: it does not build. It tags the image of the merge base (`<image>:<merge-base SHA>`) as this commit's image, because the app's `test` job runs in `<builder image>:${CIRCLE_SHA1}` and cannot start without it. If the merge base has no image, or the tag fails, it builds as usual.
+Which jobs skip, and how:
+
+- `build-and-push`: it does not build. It tags the image of the commit it compared with (`<image>:<first parent or merge base>`) as this commit's image, and halts. It always does this, so that every commit has an image: the app's `test` job runs in `<builder image>:${CIRCLE_SHA1}` and cannot start without it, and a later branch whose merge base is this commit reuses it. If that image does not exist, or the tag fails, it builds as usual.
 - `default-test-steps` and `default-test-steps-parallel`: they check out the code to `/tmp/drydock-src`, compare and halt. Put them first in your `test` job. The test image must have `git`; if it does not, the tests run as usual.
+- `run-migrations`, `create-deployment`, `notify-sentry-deploy`: they check out the code, compare and halt before they log in to Rancher or install the Sentry CLI. So a Terraform-only merge to `main` does not redeploy the same code.
 - `run-danger` does not skip.
+
+Each job that halts is marked successful, and the jobs after it still start. That is why each job checks for itself.
+
+Two cases where an application change is not built or deployed by its own pipeline:
+
+1. **Several commits pushed to `main` in one push.** CircleCI runs one pipeline, for the last commit only. If that commit changes only skip paths, the pipeline skips, and the application commits before it are not tested or deployed. Merge through PRs (one push per merge), or push an empty commit to run the full pipeline.
+2. **A failed `main` pipeline followed by a Terraform-only merge.** The Terraform-only pipeline skips; it does not deploy the failed commit. Re-run the failed pipeline (in CircleCI: "Rerun workflow from failed") once it is fixed, or push an empty commit.
 
 To change the patterns, set `skip-paths` on the job (or on `default-test-steps`). To turn the skip off, set `skip-paths: ""`. If the default branch cannot be found from `origin`, set `default-branch`.
 

@@ -155,13 +155,14 @@ examples:
 commands:
   check-changed-paths:
     description: |
-      Decide if this job can skip, on a branch that is not the default branch. The job can
-      skip only when every file that the branch changes since its merge base with the
-      default branch matches skip-paths. On the default branch nothing ever skips. A job
-      never skips when the diff cannot be computed or when no file changed (an empty
-      branch).
+      Decide if this job can skip. The job can skip only when every changed file matches
+      skip-paths. On the default branch the commit is compared with its first parent (for
+      a PR merge, that is everything the PR brings in); on other branches with the merge
+      base of the default branch. A job never skips when the diff cannot be computed (no
+      parent, a shallow clone, no merge base, the default branch is not known) or when no
+      file changed (an empty commit or branch).
 
-      Writes /tmp/drydock/skip (the merge base) when the job can skip, and
+      Writes /tmp/drydock/skip (the commit compared with) when the job can skip, and
       /tmp/drydock/default-branch when the default branch is known. It does not halt.
     parameters:
       skip-paths:
@@ -214,14 +215,18 @@ commands:
             [ -n "$DRYDOCK_SKIP_PATHS" ] || run_job "skip-paths is empty"
             [ -n "$default_branch" ] || run_job "cannot find the default branch"
             [ -n "${CIRCLE_BRANCH:-}" ] || run_job "this pipeline is not for a branch"
-            [ "$CIRCLE_BRANCH" != "$default_branch" ] || run_job "this is the default branch: nothing skips there"
             [ -z "${CIRCLE_SHA1:-}" ] || [ "$head" = "$CIRCLE_SHA1" ] || run_job "checkout $head is not CIRCLE_SHA1 $CIRCLE_SHA1"
 
-            if ! git rev-parse -q --verify "refs/remotes/origin/$default_branch" >/dev/null; then
-              timeout 120 git fetch -q origin "+refs/heads/$default_branch:refs/remotes/origin/$default_branch" || run_job "cannot fetch origin/$default_branch"
+            if [ "$CIRCLE_BRANCH" = "$default_branch" ]; then
+              base=$(git rev-parse -q --verify "$head^1" 2>/dev/null) || run_job "the commit has no parent in the checkout"
+              echo "Comparing with the first parent $base"
+            else
+              if ! git rev-parse -q --verify "refs/remotes/origin/$default_branch" >/dev/null; then
+                timeout 120 git fetch -q origin "+refs/heads/$default_branch:refs/remotes/origin/$default_branch" || run_job "cannot fetch origin/$default_branch"
+              fi
+              base=$(git merge-base "$head" "refs/remotes/origin/$default_branch" 2>/dev/null) || run_job "no merge base with origin/$default_branch"
+              echo "Comparing with the merge base $base of origin/$default_branch"
             fi
-            base=$(git merge-base "$head" "refs/remotes/origin/$default_branch" 2>/dev/null) || run_job "no merge base with origin/$default_branch"
-            echo "Comparing with the merge base $base of origin/$default_branch"
             git -c core.quotepath=off diff --name-only --no-renames "$base" "$head" > /tmp/drydock/changed-files || run_job "git diff failed"
 
             sort -u -o /tmp/drydock/changed-files /tmp/drydock/changed-files
@@ -249,9 +254,9 @@ commands:
 
   halt-if-only-skip-paths-changed:
     description: |
-      Stop the job early, with success, on a branch that is not the default branch, when
-      every file that the branch changes matches skip-paths (by default Terraform, GitHub
-      settings and docs). See check-changed-paths. Run it as the first step of a job. Jobs that need
+      Stop the job early, with success, when every changed file matches skip-paths (by
+      default Terraform, GitHub settings and docs). See check-changed-paths for what the
+      commit is compared with. Run it as the first step of a job. Jobs that need
       the job before them (for example a test job that runs in the image that
       build-and-push makes) must also run it, because a halted job counts as a success.
     parameters:
@@ -465,11 +470,12 @@ jobs:
       from the images of the commit's parents (tagged with their SHA), and from the
       cache-from images.
 
-      Skip: on a branch that is not the default branch, when every file that the branch
-      changes matches skip-paths, the job tags the image of the merge base as this commit's
-      image (so that a test job that runs in this image can start) and halts without a
-      build. If that image does not exist or the tag fails, it builds as usual. On the
-      default branch it always builds.
+      Skip: when every changed file matches skip-paths (see check-changed-paths), the job
+      tags the image of the commit it compared with (first parent on the default branch,
+      merge base elsewhere) as this commit's image and halts without a build. So every
+      commit keeps an image: a test job that runs in <image>:${CIRCLE_SHA1} can start, and a
+      later branch whose merge base is this commit can reuse it. If that image does not
+      exist or the tag fails, it builds as usual.
     docker:
       - image: cimg/base:current
     resource_class: << parameters.resource-class >>
@@ -597,7 +603,7 @@ jobs:
                 --data-binary @/tmp/drydock/manifest -o /dev/null "https://$host/v2/$path/manifests/$2"
             }
             target_tag="${DRYDOCK_IMAGE##*:}"
-            # The merge base has the same application files as this commit.
+            # That commit has the same application files as this commit.
             for tag in "$base"; do
               source="$DRYDOCK_IMAGE_REPO:$tag"
               if registry_retag "$tag" "$target_tag"; then
@@ -727,6 +733,14 @@ jobs:
         description: Resource class of the job
         type: string
         default: small
+      skip-paths:
+        description: Space-separated patterns; see check-changed-paths. Empty to never skip.
+        type: string
+        default: "terraform/ .github/ docs/ *.md"
+      default-branch:
+        description: The default branch of the repository. Empty to find it from origin.
+        type: string
+        default: ""
       rancher-context:
         description: Rancher context
         type: string
@@ -766,6 +780,10 @@ jobs:
         type: string
         default: "35m"
     steps:
+      - halt-if-only-skip-paths-changed:
+          skip-paths: << parameters.skip-paths >>
+          default-branch: << parameters.default-branch >>
+          checkout: true
       - setup-rancher-namespace:
           rancher-context: << parameters.rancher-context >>
           rancher-namespace: << parameters.rancher-namespace >>
@@ -837,6 +855,14 @@ jobs:
         description: Resource class of the job
         type: string
         default: small
+      skip-paths:
+        description: Space-separated patterns; see check-changed-paths. Empty to never skip.
+        type: string
+        default: "terraform/ .github/ docs/ *.md"
+      default-branch:
+        description: The default branch of the repository. Empty to find it from origin.
+        type: string
+        default: ""
       rancher-context:
         description: Rancher context
         type: string
@@ -873,6 +899,10 @@ jobs:
         description: The service account to add the image pull secrets
         type: string
     steps:
+      - halt-if-only-skip-paths-changed:
+          skip-paths: << parameters.skip-paths >>
+          default-branch: << parameters.default-branch >>
+          checkout: true
       - setup-rancher-namespace:
           rancher-context: << parameters.rancher-context >>
           rancher-namespace: << parameters.rancher-namespace >>
@@ -918,6 +948,14 @@ jobs:
         description: Resource class of the job
         type: string
         default: small
+      skip-paths:
+        description: Space-separated patterns; see check-changed-paths. Empty to never skip.
+        type: string
+        default: "terraform/ .github/ docs/ *.md"
+      default-branch:
+        description: The default branch of the repository. Empty to find it from origin.
+        type: string
+        default: ""
       sentry-project:
         description: The name of the project in Sentry
         type: string
@@ -933,6 +971,9 @@ jobs:
         default: ""
     steps:
       - checkout
+      - halt-if-only-skip-paths-changed:
+          skip-paths: << parameters.skip-paths >>
+          default-branch: << parameters.default-branch >>
       - run:
           name: Install Sentry CLI
           command: |
